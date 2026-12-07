@@ -1,0 +1,424 @@
+generator client {
+  provider = "prisma-client-js"
+}
+datasource db {
+  provider = "postgresql"
+  url      = env("DATABASE_URL")
+}
+
+// ============ المستخدمون والمصادقة ============
+enum Role {
+  USER
+  ADMIN
+  SUPPORT
+}          // ADMIN/SUPPORT تستخدمهما لوحة المدير المنفصلة
+enum UserStatus {
+  ACTIVE
+  SUSPENDED
+  BANNED
+}
+enum Locale {
+  ar
+  tr
+  en
+}
+
+model User {
+  id            String     @id @default(cuid())
+  publicId      Int        @unique @default(autoincrement()) // ID يظهر للمستخدم
+  username      String     @unique
+  email         String?    @unique
+  emailVerified DateTime?
+  phone         String?    @unique
+  phoneVerified DateTime?
+  passwordHash  String?    // argon2id؛ فارغ لمن يسجل عبر Google فقط
+  role          Role       @default(USER)
+  status        UserStatus @default(ACTIVE)
+  locale        Locale     @default(ar)
+  currency      String     @default("TRY") // عملة العرض المفضلة
+  kycStatus     KycStatus  @default(NOT_VERIFIED)
+  createdAt     DateTime   @default(now())
+  updatedAt     DateTime   @updatedAt
+  lastLoginAt   DateTime?
+  failedLogins  Int        @default(0)
+  lockedUntil   DateTime?
+
+  accounts      OAuthAccount[]
+  sessions      Session[]
+  devices       LoginDevice[]
+  twoFactor     TwoFactor?
+  tokens        VerificationToken[]
+  kycRequests   KycRequest[]
+  wallet        Wallet?
+  orders        Order[]
+  payments      Payment[]
+  tickets       Ticket[]
+  notifications Notification[]
+  turkcellTopups TurkcellTopup[]
+  deposits      DepositRequest[]
+}
+
+model OAuthAccount {
+  id                String @id @default(cuid())
+  userId            String
+  provider          String // google
+  providerAccountId String
+  user              User   @relation(fields: [userId], references: [id], onDelete: Cascade)
+  @@unique([provider, providerAccountId])
+}
+
+model Session {
+  id         String   @id @default(cuid())
+  userId     String
+  tokenHash  String   @unique // نخزّن هاش التوكن فقط
+  ip         String?
+  userAgent  String?
+  createdAt  DateTime @default(now())
+  expiresAt  DateTime
+  revokedAt  DateTime?
+  user       User     @relation(fields: [userId], references: [id], onDelete: Cascade)
+  @@index([userId])
+}
+
+model LoginDevice {
+  id          String   @id @default(cuid())
+  userId      String
+  fingerprint String   // هاش (UA + معلومات الجهاز)
+  label       String?
+  firstSeenAt DateTime @default(now())
+  lastSeenAt  DateTime @default(now())
+  user        User     @relation(fields: [userId], references: [id], onDelete: Cascade)
+  @@unique([userId, fingerprint])
+}
+
+enum TokenType {
+  EMAIL_VERIFY
+  PHONE_OTP
+  PASSWORD_RESET
+  LOGIN_2FA
+}
+model VerificationToken {
+  id        String    @id @default(cuid())
+  userId    String
+  type      TokenType
+  tokenHash String    @unique
+  expiresAt DateTime
+  usedAt    DateTime?
+  attempts  Int       @default(0)
+  createdAt DateTime  @default(now())
+  user      User      @relation(fields: [userId], references: [id], onDelete: Cascade)
+  @@index([userId, type])
+}
+
+model TwoFactor {
+  id            String    @id @default(cuid())
+  userId        String    @unique
+  secretEnc     String    // سر TOTP مشفّر AES-256-GCM
+  enabled       Boolean   @default(false)
+  enabledAt     DateTime?
+  lastStep      Int?      // آخر نافذة TOTP مستخدمة (يمنع إعادة استخدام الرمز)
+  user          User      @relation(fields: [userId], references: [id], onDelete: Cascade)
+  recoveryCodes RecoveryCode[]
+}
+model RecoveryCode {
+  id          String    @id @default(cuid())
+  twoFactorId String
+  codeHash    String
+  usedAt      DateTime?
+  twoFactor   TwoFactor @relation(fields: [twoFactorId], references: [id], onDelete: Cascade)
+  @@index([twoFactorId])
+}
+
+// ============ توثيق الهوية KYC ============
+enum KycStatus {
+  NOT_VERIFIED
+  PENDING
+  VERIFIED
+  REJECTED
+}
+model KycRequest {
+  id           String    @id @default(cuid())
+  userId       String
+  fullName     String
+  birthDate    DateTime
+  country      String
+  idType       String
+  idNumberEnc  String?   // مشفّر
+  status       KycStatus @default(PENDING)
+  rejectReason String?
+  reviewedById String?   // معرّف المدير (من لوحة المدير المنفصلة)
+  reviewedAt   DateTime?
+  createdAt    DateTime  @default(now())
+  user         User      @relation(fields: [userId], references: [id])
+  documents    KycDocument[]
+  @@index([userId, status])
+}
+enum KycDocType {
+  ID_FRONT
+  ID_BACK
+  SELFIE
+}
+model KycDocument {
+  id          String     @id @default(cuid())
+  requestId   String
+  type        KycDocType
+  storageKey  String     // مسار في تخزين خاص (ليس public)
+  mimeType    String
+  sha256      String
+  encrypted   Boolean    @default(true)
+  createdAt   DateTime   @default(now())
+  request     KycRequest @relation(fields: [requestId], references: [id], onDelete: Cascade)
+}
+
+// ============ المحفظة والمدفوعات ============
+model Wallet {
+  id           String   @id @default(cuid())
+  userId       String   @unique
+  balance      Decimal  @default(0) @db.Decimal(14, 4)
+  totalDeposit Decimal  @default(0) @db.Decimal(14, 4)
+  totalSpent   Decimal  @default(0) @db.Decimal(14, 4)
+  currency     String   @default("TRY")
+  version      Int      @default(0) // قفل تفاؤلي
+  updatedAt    DateTime @updatedAt
+  user         User     @relation(fields: [userId], references: [id])
+  transactions WalletTransaction[]
+}
+
+enum TxType {
+  DEPOSIT
+  ORDER_CHARGE
+  REFUND
+  ADJUSTMENT
+}
+model WalletTransaction {
+  id           String   @id @default(cuid())
+  walletId     String
+  type         TxType
+  amount       Decimal  @db.Decimal(14, 4) // موجب = إضافة، سالب = خصم
+  balanceAfter Decimal  @db.Decimal(14, 4)
+  reference    String   @unique           // رقم مرجعي فريد: يمنع تكرار الإضافة/الاسترداد
+  orderId      String?
+  paymentId    String?
+  note         String?
+  createdAt    DateTime @default(now())
+  wallet       Wallet   @relation(fields: [walletId], references: [id])
+  @@index([walletId, createdAt])
+}
+
+model PaymentMethod {
+  id        String  @id @default(cuid())
+  code      String  @unique
+  name      String
+  enabled   Boolean @default(false) // معطّل حتى الاتفاق الرسمي
+  configEnc String? // إعدادات البوابة مشفّرة
+  payments  Payment[]
+}
+enum PaymentStatus {
+  PENDING
+  PAID
+  FAILED
+  CANCELLED
+}
+model Payment {
+  id          String        @id @default(cuid())
+  userId      String
+  methodId    String
+  amount      Decimal       @db.Decimal(14, 4)
+  currency    String        @default("TRY")
+  status      PaymentStatus @default(PENDING)
+  providerRef String?       // رقم العملية عند البوابة
+  verifiedAt  DateTime?     // لا يُضاف رصيد قبل تحقق الخادم من البوابة
+  createdAt   DateTime      @default(now())
+  user        User          @relation(fields: [userId], references: [id])
+  method      PaymentMethod @relation(fields: [methodId], references: [id])
+  @@unique([methodId, providerRef])
+}
+
+// ============ الموردون والخدمات ============
+model Supplier {
+  id           String  @id @default(cuid())
+  name         String
+  apiUrl       String
+  apiKeyEnc    String? // مشفّر
+  apiSecretEnc String? // مشفّر
+  enabled      Boolean @default(false) // معطّل افتراضياً
+  createdAt    DateTime @default(now())
+  services     Service[]
+  logs         SupplierLog[]
+}
+model SupplierLog {
+  id         String   @id @default(cuid())
+  supplierId String
+  action     String
+  success    Boolean
+  message    String?
+  createdAt  DateTime @default(now())
+  supplier   Supplier @relation(fields: [supplierId], references: [id], onDelete: Cascade)
+}
+
+model Platform {
+  id      String  @id @default(cuid())
+  slug    String  @unique // tiktok, instagram...
+  name    String
+  icon    String?
+  sort    Int     @default(0)
+  visible Boolean @default(true)
+  services Service[]
+}
+model Service {
+  id            String   @id @default(cuid())
+  platformId    String
+  supplierId    String?
+  supplierSvcId String?  // رقم الخدمة عند المورد
+  name          Json     // { ar, tr, en }
+  description   Json?
+  costPrice     Decimal  @db.Decimal(14, 6) // سعر المورد لكل 1000
+  sellPrice     Decimal  @db.Decimal(14, 6) // سعر البيع لكل 1000
+  minQty        Int
+  maxQty        Int
+  popular       Boolean  @default(false)
+  visible       Boolean  @default(true)
+  platform      Platform @relation(fields: [platformId], references: [id])
+  supplier      Supplier? @relation(fields: [supplierId], references: [id])
+  orders        Order[]
+  @@index([platformId, visible])
+}
+model Coupon {
+  id        String    @id @default(cuid())
+  code      String    @unique
+  percent   Int?
+  fixed     Decimal?  @db.Decimal(14, 4)
+  maxUses   Int?
+  used      Int       @default(0)
+  expiresAt DateTime?
+  active    Boolean   @default(true)
+}
+
+// ============ الطلبات ============
+enum OrderStatus {
+  NEW
+  PROCESSING
+  COMPLETED
+  PARTIAL
+  CANCELLED
+  FAILED
+}
+model Order {
+  id             String      @id @default(cuid())
+  number         Int         @unique @default(autoincrement())
+  userId         String
+  serviceId      String
+  link           String
+  quantity       Int
+  charge         Decimal     @db.Decimal(14, 4) // ما خُصم من العميل
+  cost           Decimal     @db.Decimal(14, 4) // التكلفة الفعلية
+  status         OrderStatus @default(NEW)
+  supplierOrderId String?
+  idempotencyKey String      @unique // يمنع تكرار الطلب
+  refundedAt     DateTime?   // يمنع الاسترداد المكرر
+  createdAt      DateTime    @default(now())
+  updatedAt      DateTime    @updatedAt
+  user           User        @relation(fields: [userId], references: [id])
+  service        Service     @relation(fields: [serviceId], references: [id])
+  @@index([userId, createdAt])
+  @@index([status])
+}
+
+// قسم Turkcell: جاهز للربط ومعطّل
+model TurkcellTopup {
+  id       String   @id @default(cuid())
+  userId   String
+  phone    String
+  amount   Decimal  @db.Decimal(14, 4)
+  status   OrderStatus @default(NEW)
+  createdAt DateTime @default(now())
+  user     User     @relation(fields: [userId], references: [id])
+}
+
+// ============ الدعم والإشعارات ============
+enum TicketStatus {
+  OPEN
+  ANSWERED
+  CLOSED
+}
+model Ticket {
+  id        String       @id @default(cuid())
+  userId    String
+  category  String
+  subject   String
+  status    TicketStatus @default(OPEN)
+  createdAt DateTime     @default(now())
+  updatedAt DateTime     @updatedAt
+  user      User         @relation(fields: [userId], references: [id])
+  messages  TicketMessage[]
+}
+model TicketMessage {
+  id         String   @id @default(cuid())
+  ticketId   String
+  authorId   String
+  fromStaff  Boolean  @default(false)
+  body       String
+  attachment String?
+  createdAt  DateTime @default(now())
+  ticket     Ticket   @relation(fields: [ticketId], references: [id], onDelete: Cascade)
+}
+model Notification {
+  id        String   @id @default(cuid())
+  userId    String
+  type      String
+  title     Json
+  body      Json?
+  read      Boolean  @default(false)
+  createdAt DateTime @default(now())
+  user      User     @relation(fields: [userId], references: [id], onDelete: Cascade)
+  @@index([userId, read])
+}
+
+// ============ الإعدادات والتدقيق ============
+model Setting {
+  key   String @id
+  value Json
+}
+model AuditLog {
+  id        String   @id @default(cuid())
+  actorId   String?
+  action    String
+  target    String?
+  meta      Json?
+  ip        String?
+  createdAt DateTime @default(now())
+  @@index([actorId, createdAt])
+}
+
+// ============ طلبات الإيداع بإثبات دفع (تُراجَع من لوحة المدير المنفصلة) ============
+enum DepositStatus {
+  PENDING
+  APPROVED
+  REJECTED
+}
+model DepositRequest {
+  id            String        @id @default(cuid())
+  userId        String
+  methodId      String?
+  amount        Decimal       @db.Decimal(14, 4)
+  currency      String        @default("TRY")
+  receiptKey    String        // مسار الملف في تخزين خاص ومشفّر
+  receiptSha256 String        @unique // يمنع استخدام نفس الإثبات مرتين
+  status        DepositStatus @default(PENDING)
+  rejectReason  String?
+  reviewedById  String?
+  reviewedAt    DateTime?
+  createdAt     DateTime      @default(now())
+  user          User          @relation(fields: [userId], references: [id])
+  @@index([userId, status])
+}
+
+// أسعار الصرف تُحدَّد من لوحة المدير. المحفظة تُخزَّن دائماً بالليرة (TRY) والعملات الأخرى للعرض فقط.
+model ExchangeRate {
+  code      String   @id           // USD, EUR, SAR...
+  name      String
+  symbol    String
+  perTry    Decimal  @db.Decimal(18, 8) // كم وحدة من هذه العملة مقابل 1 TRY
+  enabled   Boolean  @default(false)
+  updatedAt DateTime @updatedAt
+}
